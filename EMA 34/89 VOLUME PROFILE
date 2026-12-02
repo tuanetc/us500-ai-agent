@@ -1,0 +1,689 @@
+//@version=6
+indicator("ALPHA MTF + Range Volume Profile", shorttitle="ALPHA VP", overlay=true, dynamic_requests=true, max_lines_count=20, max_labels_count=200, max_boxes_count=80, max_bars_back=2000)
+
+// ================= SETTINGS =================
+float forceATR = input.float(1.0, "H4 wave movement / ATR", minval=0.1, step=0.1, group="1. ALPHA")
+float tolerance4 = input.float(0.0, "H4 EMA34 + EMA89 tolerance / ATR", minval=0, step=0.05, group="1. ALPHA")
+float tolerance1 = input.float(0.0, "H1 EMA89 tolerance / ATR", minval=0, step=0.05, group="1. ALPHA")
+float slATR = input.float(0.2, "SL buffer beyond A / H1 ATR", minval=0, step=0.05, group="1. ALPHA")
+float tpTolerance = input.float(0.0, "TP zone / H4 ATR", minval=0, maxval=0.25, step=0.01, group="1. ALPHA")
+
+bool showEMA = input.bool(true, "EMA34 red / EMA89 blue", group="2. Display")
+bool showLevels = input.bool(true, "Latest Entry / SL / TP", group="2. Display")
+bool showSignals = input.bool(true, "Historical BUY / SELL", group="2. Display")
+bool showPanel = input.bool(true, "Small dashboard", group="2. Display")
+bool jsonAlerts = input.bool(true, "JSON alerts on H1", group="3. Alerts")
+
+bool showVP = input.bool(true, "Show Volume Profile", group="4. Volume Profile")
+
+int vpFrom = input.time(
+     timestamp("01 Nov 2026 00:00 +0000"),
+     "From",
+     group="4. Volume Profile",
+     confirm=true)
+
+int vpTo = input.time(
+     timestamp("01 Dec 2026 00:00 +0000"),
+     "To",
+     group="4. Volume Profile",
+     confirm=true)
+
+int vpRows = input.int(32, "Price rows", minval=12, maxval=64, group="4. Volume Profile")
+int vpBars = input.int(1500, "Maximum chart bars to scan", minval=100, maxval=2000, group="4. Volume Profile")
+int vpWidth = input.int(25, "Profile width / bars", minval=5, maxval=60, group="4. Volume Profile")
+
+float hvnFraction = input.float(
+     0.7,
+     "Highlight rows >= fraction of max volume",
+     minval=0.3,
+     maxval=1,
+     step=0.05,
+     group="4. Volume Profile")
+
+// ================= CLOSED H4 DATA =================
+f_h4data() =>
+    float e34 = ta.ema(close, 34)
+    float e89 = ta.ema(close, 89)
+    float av = ta.atr(14)
+
+    bool up = close > e34 and close[1] <= e34[1]
+    bool dn = close < e34 and close[1] >= e34[1]
+
+    bool gapUp = low > high[2]
+    bool gapDn = high < low[2]
+
+    var float aboveHigh = na
+    var float belowLow = na
+    var int aboveTime = na
+    var int belowTime = na
+    var int side = 0
+
+    float aUp = na(belowLow) ? math.min(low[1], low) : math.min(belowLow, low)
+    float aDn = na(aboveHigh) ? math.max(high[1], high) : math.max(aboveHigh, high)
+
+    int upTime = na(belowLow) ? (low < low[1] ? time : time[1]) : low < belowLow ? time : belowTime
+    int dnTime = na(aboveHigh) ? (high > high[1] ? time : time[1]) : high > aboveHigh ? time : aboveTime
+
+    if close > e34
+        if side != 1 or na(aboveHigh) or high > aboveHigh
+            aboveHigh := high
+            aboveTime := time
+        side := 1
+    else if close < e34
+        if side != -1 or na(belowLow) or low < belowLow
+            belowLow := low
+            belowTime := time
+        side := -1
+
+    bool warm = bar_index >= 100 and av > 0
+
+    [time[1], time_close[1], high[1], low[1], close[1], close[2], e34[1], e89[1], av[1], aUp[1], aDn[1], up[1], dn[1], gapUp[1], gapDn[1], warm[1], upTime[1], dnTime[1]]
+
+// ================= ORIGINAL H1 ENGINE =================
+f_h1engine() =>
+    [hTime, hCloseTime, hHigh, hLow, hClose, hPrevClose, hEMA34, hEMA89, hATR, hPriorLo, hPriorHi, hCrossUp, hCrossDn, hGapUp, hGapDn, hReady, hPriorLoTime, hPriorHiTime] = request.security(syminfo.tickerid, "240", f_h4data(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+
+    float ema89 = ta.ema(close, 89)
+    float atr1 = ta.atr(14)
+
+    var int lastH4 = na
+    bool newH4 = hReady and (na(lastH4) or hCloseTime != lastH4)
+
+    var int waveState = 0
+    var int direction = 0
+    var int waveKey = na
+    var int pullTime = na
+
+    var float a = na
+    var float b = na
+    var float c = na
+    var float extreme = na
+    var float startClose = na
+    var float seedATR = na
+
+    var int aTime = na
+    var int bTime = na
+    var int cTime = na
+    var int extremeTime = na
+
+    var bool gapFound = false
+    var bool strong = false
+
+    var int seenKey = na
+    var int blockedKey = na
+    var int consumedKey = na
+
+    var bool touchH434 = false
+    var bool touchH489 = false
+    var bool touchH189 = false
+
+    var int waitAfterBreak = na
+    var int touchFrom = na
+    var float observedCorrection = na
+
+    var bool cycleLocked = false
+    var bool wave3Confirmed = false
+    var int planBar = na
+    var int planKey = na
+    var int planDir = 0
+
+    var float entry = na
+    var float stopPrice = na
+    var float target = na
+    var float targetBand = na
+
+    var float planA = na
+    var float planB = na
+    var float planC = na
+
+    var int planATime = na
+    var int planBTime = na
+    var int planCTime = na
+
+    var string status = "CHO W1"
+    var string outcome = "N/A"
+
+    bool buy = false
+    bool sell = false
+    bool invalid = false
+    bool confirmed = false
+    bool cycleCompleted = false
+    bool tpExit = false
+    bool slExit = false
+    bool releasedThisBar = false
+
+    if cycleLocked and bar_index > planBar
+        bool stopHit = planDir == 1 ? low <= stopPrice : high >= stopPrice
+        bool targetHit = planDir == 1 ? high >= target - targetBand : low <= target + targetBand
+
+        if not stopHit and not wave3Confirmed and (planDir == 1 ? close > planB : close < planB)
+            wave3Confirmed := true
+            confirmed := true
+            outcome := "W3 XAC NHAN - CHO TP / SL"
+
+        if stopHit or targetHit
+            slExit := stopHit
+            tpExit := not stopHit and targetHit
+            cycleLocked := false
+            cycleCompleted := true
+            releasedThisBar := true
+
+            outcome := stopHit ? "CHAM SL / HET CHU KY" : "CHAM 1.618 / HET CHU KY"
+
+            waveState := 0
+            direction := 0
+            waveKey := na
+
+            a := na
+            b := na
+            c := na
+            extreme := na
+
+            gapFound := false
+            strong := false
+            seenKey := na
+
+            touchH434 := false
+            touchH489 := false
+            touchH189 := false
+
+            waitAfterBreak := na
+            observedCorrection := na
+
+    if newH4
+        lastH4 := hCloseTime
+
+        if not cycleLocked and not releasedThisBar
+            if waveState == 3
+                waveState := 0
+
+            if waveState == 1
+                gapFound := gapFound or (direction == 1 ? hGapUp : hGapDn)
+
+                bool pull = direction == 1 ? hHigh < extreme and hClose < hPrevClose : hLow > extreme and hClose > hPrevClose
+
+                strong := direction * (extreme - startClose) >= forceATR * seedATR
+
+                if pull
+                    if strong and gapFound
+                        b := extreme
+                        bTime := extremeTime
+
+                        c := direction == 1 ? hLow : hHigh
+                        cTime := hTime
+
+                        pullTime := hTime
+                        waveState := 2
+                else
+                    if (direction == 1 ? hHigh > extreme : hLow < extreme)
+                        extremeTime := hTime
+
+                    extreme := direction == 1 ? math.max(extreme, hHigh) : math.min(extreme, hLow)
+
+                    strong := direction * (extreme - startClose) >= forceATR * seedATR
+
+                if (direction == 1 ? hLow <= a : hHigh >= a)
+                    waveState := 3
+
+            else if waveState == 2
+                bool startBroken = direction == 1 ? hLow <= a : hHigh >= a
+                bool legExtended = direction == 1 ? hHigh >= b : hLow <= b
+
+                if startBroken
+                    waveState := 3
+
+                else if legExtended
+                    waveState := 1
+
+                    extreme := direction == 1 ? math.max(b, hHigh) : math.min(b, hLow)
+                    extremeTime := hTime
+
+                    b := na
+                    c := na
+                    bTime := na
+                    cTime := na
+                    pullTime := na
+
+                    touchH434 := false
+                    touchH489 := false
+                    touchH189 := false
+
+                    observedCorrection := na
+                    waitAfterBreak := na
+
+                    strong := direction * (extreme - startClose) >= forceATR * seedATR
+
+                else
+                    if (direction == 1 ? hLow < c : hHigh > c)
+                        cTime := hTime
+
+                    c := direction == 1 ? math.min(c, hLow) : math.max(c, hHigh)
+
+            if (waveState == 0 or waveState == 3) and (hCrossUp or hCrossDn)
+                waveState := 1
+                direction := hCrossUp ? 1 : -1
+                waveKey := hCloseTime
+
+                a := direction == 1 ? math.min(hPriorLo, hLow) : math.max(hPriorHi, hHigh)
+
+                aTime := direction == 1 ? (hLow < hPriorLo ? hTime : hPriorLoTime) : (hHigh > hPriorHi ? hTime : hPriorHiTime)
+
+                b := na
+                c := na
+
+                extreme := direction == 1 ? hHigh : hLow
+                extremeTime := hTime
+
+                startClose := hPrevClose
+                seedATR := hATR
+
+                gapFound := direction == 1 ? hGapUp : hGapDn
+                strong := direction * (extreme - startClose) >= forceATR * seedATR
+
+                pullTime := na
+                waitAfterBreak := na
+                observedCorrection := na
+
+    if not cycleLocked and not releasedThisBar
+        if not na(waveKey) and (na(seenKey) or seenKey != waveKey)
+            seenKey := waveKey
+
+            touchH434 := false
+            touchH489 := false
+            touchH189 := false
+
+            waitAfterBreak := na
+            observedCorrection := na
+            touchFrom := pullTime
+
+        status := not hReady ? "DANG TAI DU LIEU" : waveState == 1 ? (not gapFound ? "W1: CHO GAP" : not strong ? "W1: CHO DU LUC" : "W1: CHO NHIP HOI") : waveState == 3 ? "WAVE KHONG HOP LE" : "CHO W1 MOI"
+
+        bool allowed = waveState == 2 and (na(blockedKey) or blockedKey != waveKey) and (na(consumedKey) or consumedKey != waveKey)
+
+        if allowed
+            bool revised = na(observedCorrection) or (direction == 1 ? math.min(c, low) < observedCorrection : math.max(c, high) > observedCorrection)
+
+            if revised
+                bool first = na(observedCorrection)
+
+                observedCorrection := direction == 1 ? math.min(c, low) : math.max(c, high)
+
+                touchH434 := false
+                touchH489 := false
+                touchH189 := false
+
+                touchFrom := first ? pullTime : (direction == 1 ? low <= c : high >= c) ? time : cTime
+
+            for j = 1 to 4
+                if time[j] >= touchFrom
+                    bool pastH1Touch = low[j] <= ema89[j] + tolerance1 * atr1[j] and high[j] >= ema89[j] - tolerance1 * atr1[j]
+
+                    touchH189 := touchH189 or pastH1Touch
+
+            bool eligibleH4 = hTime >= touchFrom and hTime >= pullTime
+
+            bool h4Touch34 = eligibleH4 and hLow <= hEMA34 + tolerance4 * hATR and hHigh >= hEMA34 - tolerance4 * hATR
+
+            bool h4Touch89 = eligibleH4 and hLow <= hEMA89 + tolerance4 * hATR and hHigh >= hEMA89 - tolerance4 * hATR
+
+            touchH434 := touchH434 or h4Touch34
+            touchH489 := touchH489 or h4Touch89
+
+            bool freshH1Touch = low <= ema89 + tolerance1 * atr1 and high >= ema89 - tolerance1 * atr1
+
+            touchH189 := touchH189 or freshH1Touch
+
+            bool brokenA = direction == 1 ? low <= a : high >= a
+            bool extendedB = direction == 1 ? high >= b : low <= b
+
+            bool turns = freshH1Touch and (direction == 1 ? close > open and close > close[1] and close > ema89 : close < open and close < close[1] and close < ema89)
+
+            status := not touchH434 ? "W2: CHO EMA34 H4" : not touchH489 ? "W2: CHO EMA89 H4" : not touchH189 ? "W2: CHO EMA89 H1" : "W2: CHO H1 DAO CHIEU"
+
+            if brokenA
+                blockedKey := waveKey
+                invalid := true
+                status := "A DA BI PHA"
+
+            else if extendedB
+                waitAfterBreak := time_close
+
+                touchH434 := false
+                touchH489 := false
+                touchH189 := false
+
+                status := "W1 TIEP TUC - CHO H4"
+
+            else if not na(waitAfterBreak)
+                status := "CHO H4 CAP NHAT W1"
+
+            else if touchH434 and touchH489 and touchH189 and turns
+                float tp = math.round_to_mintick(c + (b - a) * 1.618)
+
+                float sl = math.round_to_mintick(a - direction * math.max(slATR * atr1, syminfo.mintick))
+
+                float band = tpTolerance * hATR
+
+                bool validPrices = tp > 0 and sl > 0 and direction * (tp - close) > band and direction * (close - sl) > 0
+
+                if validPrices
+                    planA := a
+                    planB := b
+                    planC := c
+
+                    planATime := aTime
+                    planBTime := bTime
+                    planCTime := cTime
+
+                    entry := close
+                    stopPrice := sl
+                    target := tp
+                    targetBand := band
+
+                    planDir := direction
+                    planKey := waveKey
+                    planBar := bar_index
+
+                    cycleLocked := true
+                    wave3Confirmed := false
+                    consumedKey := waveKey
+
+                    buy := direction == 1
+                    sell := direction == -1
+
+                    outcome := "EARLY W3 DU KIEN - CHO TP / SL"
+
+    if cycleLocked
+        status := "DANG CHU KY: CHO TP / SL"
+    else if releasedThisBar
+        status := "HET CHU KY - TIM W1 MOI"
+
+    int ev = buy ? 1 : sell ? -1 : slExit ? -2 : tpExit ? 2 : invalid ? 4 : confirmed ? 3 : 0
+    int eventKey = buy or sell or cycleCompleted or cycleLocked ? planKey : waveKey
+
+    [time_close, high, low, ev, cycleLocked, entry, stopPrice, target, planA, planB, planC, planDir, eventKey, planATime, planBTime, planCTime, status, outcome, waveState, waveKey, direction, gapFound, strong]
+
+// ================= MTF DELIVERY =================
+f_batches() =>
+    if timeframe.isminutes and timeframe.multiplier == 240
+        [tc, hi, lo, ev, lk, pe, ps, pt, pa, pb, pc, pd, pk, at, bt, ct, st, oc, ws, wk, wd, gf, sg] = request.security_lower_tf(syminfo.tickerid, "60", f_h1engine())
+
+        [tc, hi, lo, ev, lk, pe, ps, pt, pa, pb, pc, pd, pk, at, bt, ct, st, oc, ws, wk, wd, gf, sg]
+    else
+        [tc, hi, lo, ev, lk, pe, ps, pt, pa, pb, pc, pd, pk, at, bt, ct, st, oc, ws, wk, wd, gf, sg] = request.security(syminfo.tickerid, "60", f_h1engine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+        [array.from(tc), array.from(hi), array.from(lo), array.from(ev), array.from(lk), array.from(pe), array.from(ps), array.from(pt), array.from(pa), array.from(pb), array.from(pc), array.from(pd), array.from(pk), array.from(at), array.from(bt), array.from(ct), array.from(st), array.from(oc), array.from(ws), array.from(wk), array.from(wd), array.from(gf), array.from(sg)]
+
+[atc, ahi, alo, aev, alk, ape, aps, apt, apa, apb, apc, apd, apk, aat, abt, act, ast, aoc, aws, awk, awd, agf, asg] = f_batches()
+
+// ================= CLEAN CHART =================
+plot(showEMA ? ta.ema(close, 34) : na, "EMA34", color=color.red, linewidth=2)
+plot(showEMA ? ta.ema(close, 89) : na, "EMA89", color=color.blue, linewidth=2)
+
+bool onH4 = timeframe.isminutes and timeframe.multiplier == 240
+bool onH1 = timeframe.isminutes and timeframe.multiplier == 60
+bool onM15 = timeframe.isminutes and timeframe.multiplier == 15
+
+bool supported = chart.is_standard and (onH4 or onH1 or onM15)
+
+var array<line> levels = array.new<line>()
+var array<label> levelTags = array.new<label>()
+
+f_clearLevels() =>
+    for item in levels
+        line.delete(item)
+    for item in levelTags
+        label.delete(item)
+
+    array.clear(levels)
+    array.clear(levelTags)
+
+f_level(int tc, float price, string caption, color tint) =>
+    array.push(levels, line.new(tc, price, tc + 3600000, price, xloc=xloc.bar_time, color=tint, width=1))
+
+    array.push(levelTags, label.new(tc + 3600000, price, caption + " " + str.tostring(price, format.mintick), xloc=xloc.bar_time, style=label.style_label_left, color=color.new(color.black, 100), textcolor=tint, size=size.tiny))
+
+f_num(float p) =>
+    na(p) ? "null" : str.tostring(p, "#.##########")
+
+var int lastProcessed = na
+var string lastStatus = "LOADING H1"
+var string lastOutcome = "N/A"
+
+var float lastEntry = na
+var float lastSL = na
+var float lastTP = na
+
+var int lastDir = 0
+var bool locked = false
+
+bool buyAlert = false
+bool sellAlert = false
+bool tpAlert = false
+bool slAlert = false
+bool confirmAlert = false
+bool invalidAlert = false
+
+if supported and array.size(atc) > 0
+    for i = 0 to array.size(atc) - 1
+        int tc = array.get(atc, i)
+
+        bool completed = onH4 ? tc <= timenow and tc <= time_close : barstate.isconfirmed and tc <= time_close
+
+        if completed and not na(tc) and (na(lastProcessed) or tc > lastProcessed)
+            lastProcessed := tc
+
+            int ev = array.get(aev, i)
+            int key = array.get(apk, i)
+
+            lastStatus := array.get(ast, i)
+            lastOutcome := array.get(aoc, i)
+
+            lastEntry := array.get(ape, i)
+            lastSL := array.get(aps, i)
+            lastTP := array.get(apt, i)
+
+            lastDir := array.get(apd, i)
+            locked := array.get(alk, i)
+
+            if ev == 1 or ev == -1
+                f_clearLevels()
+
+                if showSignals
+                    string caption = (ev == 1 ? "BUY " : "SELL ") + str.tostring(lastEntry, format.mintick)
+
+                    label.new(tc, ev == 1 ? array.get(alo, i) : array.get(ahi, i), caption, xloc=xloc.bar_time, style=ev == 1 ? label.style_label_up : label.style_label_down, color=ev == 1 ? color.green : color.red, textcolor=color.white, size=size.tiny)
+
+                if showLevels
+                    f_level(tc, lastEntry, "ENTRY", color.yellow)
+                    f_level(tc, lastSL, "SL", color.red)
+                    f_level(tc, lastTP, "TP", color.teal)
+
+            if ev == 2 or ev == -2
+                for item in levels
+                    line.set_x2(item, tc)
+
+                for item in levelTags
+                    label.set_x(item, tc)
+
+            if onH1 and barstate.isconfirmed
+                buyAlert := ev == 1
+                sellAlert := ev == -1
+                tpAlert := ev == 2
+                slAlert := ev == -2
+                confirmAlert := ev == 3
+                invalidAlert := ev == 4
+
+                if ev != 0 and jsonAlerts
+                    string eventName = ev == 1 ? "EARLY_WAVE3_BUY" : ev == -1 ? "EARLY_WAVE3_SELL" : ev == 2 ? "TAKE_PROFIT_1618" : ev == -2 ? "STOP_LOSS" : ev == 3 ? "WAVE3_CONFIRMED" : "SETUP_INVALIDATED"
+
+                    string uid = syminfo.tickerid + ":60:" + str.tostring(key) + ":" + eventName
+
+                    bool planEvent = ev != 4
+
+                    string msg = "{\"signal_id\":\"" + uid + "\",\"symbol\":\"" + syminfo.tickerid + "\",\"timeframe\":\"60\",\"fib_timeframe\":\"240\",\"event\":\"" + eventName + "\",\"timestamp_ms\":" + str.tostring(tc)
+
+                    msg += ",\"entry\":" + f_num(planEvent ? lastEntry : na)
+                    msg += ",\"sl\":" + f_num(planEvent ? lastSL : na)
+                    msg += ",\"tp\":" + f_num(planEvent ? lastTP : na)
+                    msg += ",\"cycle_locked\":" + (locked ? "true" : "false") + "}"
+
+                    alert(msg, alert.freq_once_per_bar_close)
+
+if showLevels and supported and locked
+    for item in levels
+        line.set_x2(item, time_close + 3600000)
+
+    for item in levelTags
+        label.set_x(item, time_close + 3600000)
+
+if not showLevels
+    f_clearLevels()
+
+// ================= VOLUME PROFILE =================
+// Uses closed candles of the CURRENT chart timeframe.
+// Volume is approximated uniformly over each candle high-low.
+// Profile does not affect ALPHA signals.
+var array<box> vpBoxes = array.new<box>()
+var line pocLine = na
+var label pocTag = na
+var float poc = na
+var string vpStatus = "OFF"
+
+if barstate.islast
+    for item in vpBoxes
+        box.delete(item)
+
+    array.clear(vpBoxes)
+
+    if not na(pocLine)
+        line.delete(pocLine)
+        pocLine := na
+
+    if not na(pocTag)
+        label.delete(pocTag)
+        pocTag := na
+
+    poc := na
+    vpStatus := "OFF"
+
+    if showVP
+        int scan = math.min(vpBars, bar_index + 1)
+
+        float rangeHi = na
+        float rangeLo = na
+
+        int selected = 0
+        int missing = 0
+        int firstTime = na
+
+        // First pass: selected range.
+        for j = 0 to scan - 1
+            bool closedBar = j > 0 or barstate.isconfirmed
+
+            bool inside = closedBar and time[j] >= vpFrom and time_close[j] <= vpTo
+
+            if inside
+                selected += 1
+                firstTime := time[j]
+
+                rangeHi := na(rangeHi) ? high[j] : math.max(rangeHi, high[j])
+                rangeLo := na(rangeLo) ? low[j] : math.min(rangeLo, low[j])
+
+                if na(volume[j])
+                    missing += 1
+
+        vpStatus := vpFrom >= vpTo ? "FROM MUST BE BEFORE TO" : selected == 0 ? "NO CLOSED BARS IN RANGE" : "NO VOLUME"
+
+        if vpFrom < vpTo and selected > 0
+            float stepPrice = math.max((rangeHi - rangeLo) / vpRows, syminfo.mintick)
+
+            array<float> bins = array.new<float>(vpRows, 0.0)
+
+            // Second pass: approximate volume distribution.
+            for j = 0 to scan - 1
+                bool inside = (j > 0 or barstate.isconfirmed) and time[j] >= vpFrom and time_close[j] <= vpTo
+
+                if inside and not na(volume[j]) and volume[j] > 0
+                    int firstRow = math.max(0, math.min(vpRows - 1, int(math.floor((low[j] - rangeLo) / stepPrice))))
+
+                    int lastRow = math.max(0, math.min(vpRows - 1, int(math.floor((high[j] - rangeLo) / stepPrice))))
+
+                    if high[j] == low[j]
+                        array.set(bins, firstRow, array.get(bins, firstRow) + volume[j])
+                    else
+                        for k = firstRow to lastRow
+                            float rowLow = rangeLo + k * stepPrice
+
+                            float overlap = math.max(0.0, math.min(high[j], rowLow + stepPrice) - math.max(low[j], rowLow))
+
+                            float portion = volume[j] * overlap / (high[j] - low[j])
+
+                            array.set(bins, k, array.get(bins, k) + portion)
+
+            float maxVolume = array.max(bins)
+
+            if maxVolume > 0
+                int pocRow = array.indexof(bins, maxVolume)
+
+                poc := rangeLo + (pocRow + 0.5) * stepPrice
+
+                int left = bar_index + 5
+
+                for k = 0 to vpRows - 1
+                    float v = array.get(bins, k)
+
+                    if v > 0
+                        int w = math.max(1, int(math.round(v / maxVolume * vpWidth)))
+
+                        float bottom = rangeLo + k * stepPrice
+
+                        color tint = k == pocRow ? color.new(color.red, 25) : v >= maxVolume * hvnFraction ? color.new(color.blue, 40) : color.new(color.gray, 75)
+
+                        array.push(vpBoxes, box.new(left=left, top=bottom + stepPrice, right=left + w, bottom=bottom, xloc=xloc.bar_index, border_color=color.new(tint, 100), bgcolor=tint))
+
+                pocLine := line.new(firstTime, poc, time_close, poc, xloc=xloc.bar_time, color=color.red, width=1)
+
+                pocTag := label.new(left + vpWidth + 2, poc, "POC ~ " + str.tostring(poc, format.mintick), style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.red, size=size.small)
+
+                bool clipped = vpFrom < time[scan - 1]
+
+                vpStatus := clipped ? "PARTIAL: RANGE EXCEEDS SCAN" : missing > 0 ? "PARTIAL: MISSING VOLUME" : "READY / CHART VOLUME"
+
+// ================= DASHBOARD =================
+var table panel = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 15))
+
+if barstate.islast
+    if showPanel
+        string entryText = na(lastEntry) ? "N/A" : (lastDir == 1 ? "BUY " : "SELL ") + str.tostring(lastEntry, format.mintick)
+
+        array<string> titles = array.from(
+             "ALPHA VP",
+             "ENTRY",
+             "SL",
+             "TP",
+             "POC",
+             "PROFILE")
+
+        array<string> values = array.from(
+             supported ? lastStatus : "USE M15 / H1 / H4",
+             entryText,
+             na(lastSL) ? "N/A" : str.tostring(lastSL, format.mintick),
+             na(lastTP) ? "N/A" : str.tostring(lastTP, format.mintick),
+             na(poc) ? "N/A" : str.tostring(poc, format.mintick),
+             vpStatus)
+
+        for row = 0 to 5
+            table.cell(panel, 0, row, array.get(titles, row), text_color=color.silver, text_size=size.small)
+
+            table.cell(panel, 1, row, array.get(values, row), text_color=color.white, text_size=size.small)
+    else
+        table.clear(panel, 0, 0, 1, 5)
+
+// ================= ALERTS =================
+alertcondition(buyAlert, "EARLY_WAVE3_BUY", "BUY {{ticker}} at confirmed H1 close.")
+alertcondition(sellAlert, "EARLY_WAVE3_SELL", "SELL {{ticker}} at confirmed H1 close.")
+alertcondition(tpAlert, "TAKE_PROFIT_1618", "TP touched {{ticker}}.")
+alertcondition(slAlert, "STOP_LOSS", "SL touched {{ticker}}.")
+alertcondition(confirmAlert, "WAVE3_CONFIRMED", "W1 endpoint broken {{ticker}}.")
+alertcondition(invalidAlert, "SETUP_INVALIDATED", "Pending setup invalidated {{ticker}}.")
